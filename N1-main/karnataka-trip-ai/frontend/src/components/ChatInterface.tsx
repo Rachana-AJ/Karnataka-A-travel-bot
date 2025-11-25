@@ -100,32 +100,93 @@ const ChatInterface: React.FC = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // ---------- Map click handler ----------
-  const MapClickHandler = () => {
-    useMapEvents({
-      click(e) {
-        const lat = e.latlng?.lat;
-        const lng = e.latlng?.lng;
-        if (typeof lat !== "number" || typeof lng !== "number" || Number.isNaN(lat) || Number.isNaN(lng)) {
-          toast({ title: "Invalid coordinates", description: "Could not read coordinates.", variant: "destructive" });
-          return;
-        }
+  // ---------- Helper: shorten long place names ----------
+const shortenPlace = (fullName: string) => {
+  if (!fullName) return fullName;
+  return fullName.split(",")[0]; // take only city/village name
+};
 
-        setClickMarker({ lat, lng });
+// ---------- Map click handler (FINAL WORKING VERSION) ----------
+const MapClickHandler = () => {
+  useMapEvents({
+    async click(e) {
+      const lat = e.latlng?.lat;
+      const lng = e.latlng?.lng;
 
-        if (searchMarker) {
-          // If origin exists, compute route A->B using OSRM
-          fetchOsrmAndShowRoute(searchMarker.lat, searchMarker.lng, lat, lng);
-        } else {
-          const coordText = `Coordinates selected: (${lat.toFixed(6)}, ${lng.toFixed(6)})`;
-          const userMsg: Message = { role: "user", content: coordText };
-          setMessages((prev) => [...prev, userMsg]);
-          callChat(messagesRef.current, userMsg).catch(console.error);
-        }
-      },
-    });
-    return null;
-  };
+      if (!lat || !lng) return;
+
+      setClickMarker({ lat, lng });
+
+      if (searchMarker) {
+        fetchOsrmAndShowRoute(searchMarker.lat, searchMarker.lng, lat, lng);
+        return;
+      }
+
+      // 1️⃣ Reverse geocode
+      const placeName = await reverseGeocode(lat, lng);
+      const locationName = placeName || `Lat: ${lat}, Lng: ${lng}`;
+
+       // 2️⃣ Use shortened name for Unsplash
+      const cleanName = placeName ? shortenPlace(placeName) : "";
+
+      // 2️⃣ Fetch image directly
+      const imageUrl = await fetchPlaceImage(locationName);
+
+      // 3️⃣ Send message with text + IMAGE URL (your slider will auto-detect it)
+     const finalMsg = imageUrl && imageUrl.startsWith("http")
+  ? `${locationName}\n${imageUrl}`
+  : locationName;
+
+
+      const userMsg: Message = { role: "user", content: finalMsg };
+      setMessages((prev) => [...prev, userMsg]);
+
+      callChat(messagesRef.current, userMsg).catch(console.error);
+    },
+  });
+  return null;
+};
+
+
+  // Convert clicked coordinates to place name and autofill input box
+const reverseGeocode = async (lat: number, lng: number) => {
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json`
+    );
+
+    const data = await res.json();
+
+    if (data && data.display_name) {
+      setInput(data.display_name); // auto-fill textbox
+      return data.display_name;
+    } else {
+      setInput(`Lat: ${lat}, Lng: ${lng}`);
+      return null;
+    }
+  } catch (err) {
+    console.error("Reverse geocode error:", err);
+    setInput(`Lat: ${lat}, Lng: ${lng}`);
+  }
+};
+
+  // ---------- Fetch image of clicked place ----------
+const fetchPlaceImage = async (place: string) => {
+  try {
+    const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(place)}&client_id=_JMSi0ZmYapPr_IJCEUEbJ1M_J9kRwm-xsNUwcw2EVA`;
+    const res = await fetch(url);
+    const data = await res.json();
+
+    if (data?.results?.length > 0) {
+      return data.results[0].urls.small;
+    }
+  } catch (e) {
+    console.error("Image fetch error:", e);
+  }
+  return null;
+};
+
+
 
   // ---------- OSRM route helper ----------
   const fetchOsrmAndShowRoute = useCallback(async (...coords: number[]) => {
@@ -171,7 +232,7 @@ const ChatInterface: React.FC = () => {
     }
   }, [toast]);
 
-  // ---------- Geocode single place ----------
+  // ---------- Geocode single place (Nominatim) ----------
   const geocodePlace = useCallback(async (place: string) => {
     if (!place || !place.trim()) return null;
     try {
@@ -190,6 +251,27 @@ const ChatInterface: React.FC = () => {
       return null;
     }
   }, []);
+
+  // ---------- Fetch Unsplash Images ----------
+const fetchUnsplashImages = async (query: string) => {
+  try {
+    const UNSPLASH_URL = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(
+      query
+    )}&per_page=6&client_id=${import.meta.env.VITE_UNSPLASH_ACCESS_KEY}`;
+
+    const res = await fetch(UNSPLASH_URL);
+    if (!res.ok) return [];
+
+    const json = await res.json();
+    if (!json?.results) return [];
+
+    return json.results.map((img: any) => img.urls.small);
+  } catch (err) {
+    console.error("Unsplash error:", err);
+    return [];
+  }
+};
+
 
   // ---------- Extract multiple place tokens from user message ----------
   // Strategy: split by commas and " and " / " & " / " to " and then trim words like 'visit', 'travel', 'for', durations.
@@ -216,6 +298,66 @@ const ChatInterface: React.FC = () => {
       .slice(0, 12); // cap to 12 places to be safe
 
     return candidates;
+  };
+
+  // ----------------- METHOD 1: Regex based location extraction -----------------
+  const extractLocationRegex = (text: string): string | null => {
+    if (!text) return null;
+
+    // Common weather phrases — we only run regex extraction for weather-like queries to avoid false positives
+    const weatherRegex = /\b(weather|climate|rain|raining|temperature|hot|cold|forecast)\b/i;
+
+    if (!weatherRegex.test(text)) return null; // run only on weather-related queries
+
+    // extract location after keywords
+    const regexList = [
+      /\bweather\s+(?:in|at|of)\s+([A-Za-z\s]+)$/i,
+      /\bclimate\s+(?:in|at|of)\s+([A-Za-z\s]+)$/i,
+      /\brain\s+(?:in|at|of)\s+([A-Za-z\s]+)$/i,
+      /\btemperature\s+(?:in|at|of)\s+([A-Za-z\s]+)$/i,
+      /(?:in|at|to)\s+([A-Za-z\s]+)$/i,
+    ];
+
+    for (const reg of regexList) {
+      const match = text.match(reg);
+      if (match) {
+        const place = match[1];
+        if (place) return place.trim();
+      }
+    }
+
+    // fallback: try to capture "weather <place>" without preposition
+    const alt = text.match(/\bweather\s+([A-Za-z\s]+)$/i);
+    if (alt && alt[1]) return alt[1].trim();
+
+    return null;
+  };
+
+  // ----------------- METHOD 3: Keyword weather intent + fallback reverse geocoding -----------------
+  const hasWeatherIntent = (text: string): boolean => {
+    return /\b(weather|rain|raining|climate|hot|cold|sunny|temperature|forecast)\b/i.test(text);
+  };
+
+  // Open-Meteo Reverse Geocoding
+  const reverseGeocodeFree = async (query: string) => {
+    try {
+      const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=1&language=en&format=json`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        console.warn("reverseGeocodeFree: non-OK response", res.status);
+        return null;
+      }
+      const json = await res.json();
+
+      if (json?.results?.length > 0) {
+        const r = json.results[0];
+        // open-meteo returns {id, name, latitude, longitude, country, ...}
+        return { lat: r.latitude, lng: r.longitude, label: r.name + (r.country ? `, ${r.country}` : "") };
+      }
+    } catch (err) {
+      console.warn("reverseGeocodeFree error:", err);
+    }
+    return null;
   };
 
   // ---------- Fetch weather and compute simple score ----------
@@ -360,7 +502,24 @@ const ChatInterface: React.FC = () => {
         `(if travelling at ~50 km/hr)`;
 
       // append assistant message describing plan
-      setMessages((prev) => [...prev, { role: "assistant", content: assistantContent }]);
+     // Fetch an image for each place (ONLY top 1 to avoid spam)
+const imageLines: string[] = [];
+for (const p of ordered) {
+  const shortName = p.label?.split(",")[0] ?? p.name;
+  const imgs = await fetchUnsplashImages(shortName);
+  if (imgs.length > 0) {
+    imageLines.push(`📍 ${shortName}\n🖼️ ${imgs[0]}`);
+  }
+}
+
+const fullMsg =
+  assistantContent +
+  (imageLines.length > 0
+    ? `\n\n📸 Image previews:\n${imageLines.join("\n\n")}`
+    : "");
+
+setMessages((prev) => [...prev, { role: "assistant", content: fullMsg }]);
+
       return { ordered, routeInfo: { distanceKm, travelTimeStr }, geojson };
     } catch (err) {
       console.error("weatherSmartOptimize error:", err);
@@ -411,21 +570,115 @@ const ChatInterface: React.FC = () => {
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
 
-    // Extract place tokens
-    const tokens = extractPlacesFromText(typed);
+    // ------------------- FULL LOCATION EXTRACTION PIPELINE -------------------
 
-    // If any tokens found, attempt weather-smart optimize automatically (Option A)
+    // Method 1: Regex direct location (for weather-like queries)
+    let locationFromRegex = extractLocationRegex(typed);
+
+    // Method 3: Weather intent check
+    const weatherIntent = hasWeatherIntent(typed);
+
+    // Fall back to your older multi-place extractor
+    let tokens = extractPlacesFromText(typed);
+
+    // CASE 1: Regex extracted a clean single place and there are no tokens — prefer regex result
+    if (locationFromRegex && tokens.length === 0) {
+      // geocode regex place to obtain coordinates and drop marker
+      const gGeo = await geocodePlace(locationFromRegex);
+      if (gGeo) {
+        tokens = [gGeo.label ?? locationFromRegex];
+
+        // set search marker and fly to it
+        setSearchMarker({ lat: gGeo.lat, lng: gGeo.lng, label: gGeo.label });
+        try {
+          if (mapRef.current) {
+            mapRef.current.flyTo([gGeo.lat, gGeo.lng], 12, { duration: 1.0 });
+          }
+        } catch (err) {
+          // ignore map animation errors
+        }
+
+        // fetch weather for that location and inform user
+        const w = await fetchWeatherMaxPop(gGeo.lat, gGeo.lng);
+        const pop = Math.round((w.maxPop ?? 0) * 100);
+        setMessages((prev) => [
+          ...prev,
+          { role: "assistant", content: `🌦️ Weather at ${gGeo.label?.split(",")[0] ?? locationFromRegex}: Rain probability next 12h — ${pop}%` },
+        ]);
+      } else {
+        // couldn't geocode regex result - still keep token as text so backend gets it
+        tokens = [locationFromRegex];
+      }
+    }
+
+    // CASE 2: Weather intent present but no place → use reverse geocoding fallback
+    if (weatherIntent && tokens.length === 0 && !locationFromRegex) {
+      const fallback = await reverseGeocodeFree(typed);
+      if (fallback) {
+        tokens = [fallback.label];
+        // set search marker so map centers on detected place
+        setSearchMarker({ lat: fallback.lat, lng: fallback.lng, label: fallback.label });
+        try {
+          if (mapRef.current) {
+            mapRef.current.flyTo([fallback.lat, fallback.lng], 12, { duration: 1.0 });
+          }
+        } catch (err) {
+          // ignore
+        }
+
+        const w = await fetchWeatherMaxPop(fallback.lat, fallback.lng);
+        const pop = Math.round((w.maxPop ?? 0) * 100);
+
+        setMessages(prev => [
+          ...prev,
+          {
+            role: "assistant",
+            content: `🌦️ Weather at ${fallback.label}: Rain probability next 12h — ${pop}%`
+          }
+        ]);
+      }
+    }
+
+    // If tokens found, attempt weather-smart optimize automatically (Option A)
     if (tokens.length > 0) {
-      // Geocode tokens; if only one token, we still geocode and set searchMarker and fetch route only if multiple? We'll set marker and fetch weather
+      // Geocode tokens; if only one token, we geocode and set searchMarker and fetch weather
       if (tokens.length === 1) {
         const g = await geocodePlace(tokens[0]);
         if (g) {
+          // If we already set searchMarker above, this will just overwrite with same coords; that's fine.
           setSearchMarker({ lat: g.lat, lng: g.lng, label: g.label });
+          try {
+            if (mapRef.current) {
+              mapRef.current.flyTo([g.lat, g.lng], 12, { duration: 1.0 });
+            }
+          } catch (err) {
+            // ignore
+          }
           // fetch weather for single place (so user sees weather message)
           const w = await fetchWeatherMaxPop(g.lat, g.lng);
           const pop = Math.round((w.maxPop ?? 0) * 100);
-          const weatherMsg = `🌤️ ${g.label?.split(",")[0] ?? tokens[0]} — Rain next 12h: ${pop}%`;
-          setMessages((prev) => [...prev, { role: "assistant", content: weatherMsg }]);
+         const placeNameShort = g.label?.split(",")[0] ?? tokens[0];
+const weatherMsg = `🌤️ ${placeNameShort} — Rain next 12h: ${pop}%`;
+
+/// Unsplash images
+const images = await fetchUnsplashImages(placeNameShort);
+
+let imgBlock = "";
+if (images.length > 0) {
+  imgBlock = images.map((url) => `🖼️ ${url}`).join("\n");
+}
+
+setMessages((prev) => [
+  ...prev,
+  {
+    role: "assistant",
+    content: weatherMsg + (imgBlock ? `\n\n📸 Popular images:\n${imgBlock}` : "")
+  }
+]);
+
+        } else {
+          // could not geocode single token — tell the user
+          setMessages((prev) => [...prev, { role: "assistant", content: `I couldn't find location for "${tokens[0]}".` }]);
         }
       } else {
         // Multiple places: run full weather-smart optimization
